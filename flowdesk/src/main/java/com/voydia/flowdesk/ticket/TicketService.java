@@ -36,7 +36,7 @@ public class TicketService {
     @Transactional
     public TicketEntity create(TicketRequest request) {
         AuthenticatedUser actor = CurrentUser.get();
-        if (actor.role() != UserRole.EMPLOYEE && actor.role() != UserRole.ADMIN) throw ApiException.forbidden();
+        requireRole(actor, UserRole.EMPLOYEE);
         if (actor.departmentId() == null) throw ApiException.invalid("User must belong to a department to create a ticket");
         TicketCategoryEntity category = categories.selectById(request.categoryId());
         if (category == null || !Boolean.TRUE.equals(category.getActive())) throw ApiException.notFound("Active category not found");
@@ -64,7 +64,9 @@ public class TicketService {
         if (priority != null) query.eq(TicketEntity::getPriority, priority.name());
         switch (actor.role()) {
             case EMPLOYEE -> query.eq(TicketEntity::getRequesterId, actor.id());
-            case AGENT -> query.eq(TicketEntity::getAssigneeId, actor.id());
+            case AGENT -> query.and(scope -> scope.eq(TicketEntity::getAssigneeId, actor.id())
+                    .or(actor.departmentId() != null, available -> available.eq(TicketEntity::getDepartmentId, actor.departmentId())
+                            .isNull(TicketEntity::getAssigneeId).eq(TicketEntity::getStatus, TicketStatus.NEW.name())));
             case SUPERVISOR -> query.eq(TicketEntity::getDepartmentId, actor.departmentId() == null ? -1L : actor.departmentId());
             case ADMIN -> { }
         }
@@ -74,13 +76,25 @@ public class TicketService {
 
     public TicketEntity get(long id) {
         TicketEntity ticket = requireTicket(id);
-        requireScope(ticket, CurrentUser.get());
+        AuthenticatedUser actor = CurrentUser.get();
+        requireScope(ticket, actor);
+        if (actor.role() == UserRole.AGENT && !actor.id().equals(ticket.getAssigneeId())
+                && !(actor.departmentId() != null && actor.departmentId().equals(ticket.getDepartmentId())
+                && ticket.getAssigneeId() == null && TicketStatus.NEW.name().equals(ticket.getStatus()))) {
+            throw ApiException.forbidden();
+        }
         return ticket;
     }
 
     public List<TicketHistoryEntity> history(long id) {
         TicketEntity ticket = requireTicket(id);
-        requireScope(ticket, CurrentUser.get());
+        AuthenticatedUser actor = CurrentUser.get();
+        requireScope(ticket, actor);
+        if (actor.role() == UserRole.AGENT && !actor.id().equals(ticket.getAssigneeId())
+                && !(actor.departmentId() != null && actor.departmentId().equals(ticket.getDepartmentId())
+                && ticket.getAssigneeId() == null && TicketStatus.NEW.name().equals(ticket.getStatus()))) {
+            throw ApiException.forbidden();
+        }
         return histories.selectList(new LambdaQueryWrapper<TicketHistoryEntity>()
                 .eq(TicketHistoryEntity::getTicketId, id).orderByAsc(TicketHistoryEntity::getId));
     }
@@ -100,6 +114,14 @@ public class TicketService {
     }
 
     @Transactional public TicketEntity accept(long id, TicketActionRequest request) {
+        AuthenticatedUser actor = CurrentUser.get();
+        requireRole(actor, UserRole.AGENT);
+        TicketEntity ticket = requireTicket(id);
+        if (ticket.getAssigneeId() == null && ticket.getStatus().equals(TicketStatus.NEW.name())
+                && actor.departmentId() != null && actor.departmentId().equals(ticket.getDepartmentId())) {
+            claimAndAccept(ticket, request, actor);
+            return requireTicket(id);
+        }
         return transition(id, request, UserRole.AGENT, TicketStatus.ASSIGNED, TicketStatus.ACCEPTED, "ACCEPTED", true);
     }
     @Transactional public TicketEntity start(long id, TicketActionRequest request) {
@@ -119,14 +141,28 @@ public class TicketService {
         return changed;
     }
     @Transactional public TicketEntity reopen(long id, TicketActionRequest request) {
-        return transition(id, request, UserRole.EMPLOYEE, TicketStatus.CLOSED, TicketStatus.IN_PROGRESS, "REOPENED", false);
+        AuthenticatedUser actor = CurrentUser.get();
+        requireRole(actor, UserRole.EMPLOYEE);
+        TicketEntity ticket = requireTicket(id);
+        if (!actor.id().equals(ticket.getRequesterId())) throw ApiException.forbidden();
+        requireVersion(ticket, request.version());
+        TicketStatus from = TicketStatus.valueOf(ticket.getStatus());
+        if (from != TicketStatus.RESOLVED && from != TicketStatus.CLOSED) {
+            throw ApiException.invalid("Only resolved or closed tickets can be reopened");
+        }
+        update(ticket, request.version(), TicketStatus.IN_PROGRESS, "REOPENED", request.note(), null);
+        return requireTicket(id);
     }
     @Transactional public TicketEntity cancel(long id, TicketActionRequest request) {
         AuthenticatedUser actor = CurrentUser.get();
         requireRole(actor, UserRole.EMPLOYEE, UserRole.ADMIN);
         TicketEntity ticket = requireTicket(id);
         if (actor.role() != UserRole.ADMIN && !ticket.getRequesterId().equals(actor.id())) throw ApiException.forbidden();
+        requireVersion(ticket, request.version());
         TicketStatus from = TicketStatus.valueOf(ticket.getStatus());
+        if (from == TicketStatus.RESOLVED || from == TicketStatus.CLOSED || from == TicketStatus.CANCELLED) {
+            throw ApiException.invalid("Resolved or terminal tickets cannot be cancelled");
+        }
         if (!from.canTransitionTo(TicketStatus.CANCELLED)) throw ApiException.invalid("Ticket cannot be cancelled from " + from);
         update(ticket, request.version(), TicketStatus.CANCELLED, "CANCELLED", request.note(), null);
         return requireTicket(id);
@@ -160,6 +196,7 @@ public class TicketService {
         if (next == current) throw ApiException.invalid("Ticket is already at the highest priority");
         int changed = tickets.update(null, new LambdaUpdateWrapper<TicketEntity>()
                 .eq(TicketEntity::getId, id).eq(TicketEntity::getVersion, request.version())
+                .eq(TicketEntity::getStatus, ticket.getStatus())
                 .set(TicketEntity::getPriority, next.name()).set(TicketEntity::getVersion, request.version() + 1));
         if (changed == 0) throw ApiException.conflict("Ticket was changed by another user; reload and retry");
         history(ticket, actor, "ESCALATED", TicketStatus.valueOf(ticket.getStatus()), TicketStatus.valueOf(ticket.getStatus()), request.note());
@@ -170,13 +207,14 @@ public class TicketService {
     protected TicketEntity transition(long id, TicketActionRequest request, UserRole role, TicketStatus from,
                                       TicketStatus to, String action, boolean mustBeAssignee) {
         AuthenticatedUser actor = CurrentUser.get();
-        requireRole(actor, role, UserRole.ADMIN);
+        requireRole(actor, role);
         TicketEntity ticket = requireTicket(id);
         if (mustBeAssignee) {
             if (!actor.id().equals(ticket.getAssigneeId())) throw ApiException.forbidden();
         } else if (role == UserRole.EMPLOYEE && !actor.id().equals(ticket.getRequesterId())) {
             throw ApiException.forbidden();
         }
+        requireVersion(ticket, request.version());
         if (!ticket.getStatus().equals(from.name()) || !from.canTransitionTo(to)) {
             throw ApiException.invalid("Ticket cannot transition from " + ticket.getStatus() + " to " + to);
         }
@@ -210,6 +248,18 @@ public class TicketService {
         histories.insert(history);
     }
 
+    private void claimAndAccept(TicketEntity ticket, TicketActionRequest request, AuthenticatedUser actor) {
+        requireVersion(ticket, request.version());
+        int changed = tickets.update(null, new LambdaUpdateWrapper<TicketEntity>()
+                .eq(TicketEntity::getId, ticket.getId()).eq(TicketEntity::getVersion, request.version())
+                .eq(TicketEntity::getDepartmentId, actor.departmentId()).isNull(TicketEntity::getAssigneeId)
+                .eq(TicketEntity::getStatus, TicketStatus.NEW.name())
+                .set(TicketEntity::getAssigneeId, actor.id()).set(TicketEntity::getStatus, TicketStatus.ACCEPTED.name())
+                .set(TicketEntity::getVersion, request.version() + 1));
+        if (changed == 0) throw ApiException.conflict("Ticket was claimed by another agent; reload and retry");
+        history(ticket, actor, "CLAIMED_AND_ACCEPTED", TicketStatus.NEW, TicketStatus.ACCEPTED, request.note());
+    }
+
     private TicketEntity requireTicket(long id) {
         TicketEntity ticket = tickets.selectById(id);
         if (ticket == null) throw ApiException.notFound("Ticket not found");
@@ -220,7 +270,13 @@ public class TicketService {
         switch (actor.role()) {
             case ADMIN -> { }
             case EMPLOYEE -> { if (!ticket.getRequesterId().equals(actor.id())) throw ApiException.forbidden(); }
-            case AGENT -> { if (!actor.id().equals(ticket.getAssigneeId())) throw ApiException.forbidden(); }
+            case AGENT -> {
+                boolean assignedToActor = actor.id().equals(ticket.getAssigneeId());
+                boolean availableInDepartment = actor.departmentId() != null
+                        && actor.departmentId().equals(ticket.getDepartmentId())
+                        && ticket.getAssigneeId() == null && TicketStatus.NEW.name().equals(ticket.getStatus());
+                if (!assignedToActor && !availableInDepartment) throw ApiException.forbidden();
+            }
             case SUPERVISOR -> requireDepartmentScope(ticket, actor);
         }
     }

@@ -13,8 +13,11 @@ import java.util.List;
 public class SlaService {
     private final TicketMapper tickets;
     private final SlaEventMapper events;
+    private final TicketHistoryMapper histories;
 
-    public SlaService(TicketMapper tickets, SlaEventMapper events) { this.tickets = tickets; this.events = events; }
+    public SlaService(TicketMapper tickets, SlaEventMapper events, TicketHistoryMapper histories) {
+        this.tickets = tickets; this.events = events; this.histories = histories;
+    }
 
     @Scheduled(fixedDelayString = "${flowdesk.sla.scan-interval:PT1M}")
     @Transactional
@@ -29,6 +32,7 @@ public class SlaService {
     private void recordOverdue(TicketEntity ticket) {
         int updated = tickets.update(null, new LambdaUpdateWrapper<TicketEntity>()
                 .eq(TicketEntity::getId, ticket.getId()).eq(TicketEntity::getVersion, ticket.getVersion())
+                .eq(TicketEntity::getStatus, ticket.getStatus())
                 .eq(TicketEntity::getSlaEscalated, false).lt(TicketEntity::getSlaDueAt, LocalDateTime.now())
                 .set(TicketEntity::getSlaEscalated, true)
                 .set(TicketEntity::getPriority, TicketPriority.CRITICAL.name())
@@ -40,5 +44,12 @@ public class SlaService {
         event.setEventType("ESCALATED");
         event.setDetails("SLA deadline passed at " + ticket.getSlaDueAt());
         events.insert(event);
+        TicketHistoryEntity history = new TicketHistoryEntity();
+        history.setTicketId(ticket.getId());
+        history.setAction("SLA_ESCALATED");
+        history.setFromStatus(ticket.getStatus());
+        history.setToStatus(ticket.getStatus());
+        history.setNote("Priority changed from " + ticket.getPriority() + " to CRITICAL");
+        histories.insert(history);
     }
 }

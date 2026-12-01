@@ -15,7 +15,7 @@ public enum TicketStatus {
     CANCELLED;
 
     private static final Map<TicketStatus, Set<TicketStatus>> TRANSITIONS = Map.of(
-            NEW, EnumSet.of(ASSIGNED, CANCELLED),
+            NEW, EnumSet.of(ASSIGNED, ACCEPTED, CANCELLED),
             ASSIGNED, EnumSet.of(ACCEPTED, CANCELLED),
             ACCEPTED, EnumSet.of(IN_PROGRESS, ASSIGNED, CANCELLED),
             IN_PROGRESS, EnumSet.of(WAITING_FOR_REQUESTER, RESOLVED, ASSIGNED, CANCELLED),

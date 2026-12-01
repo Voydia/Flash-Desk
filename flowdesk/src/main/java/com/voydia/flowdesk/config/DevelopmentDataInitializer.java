@@ -42,7 +42,7 @@ public class DevelopmentDataInitializer {
     private static void seed(UserMapper users, PasswordEncoder encoder, String username, String displayName,
                              String email, String role, Long departmentId) {
         if (users.selectCount(Wrappers.<UserEntity>lambdaQuery().eq(UserEntity::getUsername, username)) > 0) return;
-        UserEntity user = new UserEntity(); user.setUsername(username); user.setPasswordHash(encoder.encode("FlowDeskDev123!"));
+        UserEntity user = new UserEntity(); user.setUsername(username); user.setPasswordHash(encoder.encode(System.getenv().getOrDefault("FLOWDESK_DEV_PASSWORD", "FlowDeskDev123!")));
         user.setDisplayName(displayName); user.setEmail(email); user.setRole(role); user.setDepartmentId(departmentId); user.setEnabled(true);
         users.insert(user);
     }

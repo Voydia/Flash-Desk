@@ -12,6 +12,7 @@ import javax.crypto.SecretKey;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
+import java.util.UUID;
 
 @Service
 public class JwtService {
@@ -30,7 +31,7 @@ public class JwtService {
 
     public String issue(UserEntity user) {
         Instant now = Instant.now();
-        return Jwts.builder().subject(user.getUsername()).claim("uid", user.getId())
+        return Jwts.builder().id(UUID.randomUUID().toString()).subject(user.getUsername()).claim("uid", user.getId())
                 .claim("role", user.getRole()).claim("departmentId", user.getDepartmentId())
                 .issuedAt(Date.from(now)).expiration(Date.from(now.plus(expiration)))
                 .signWith(key).compact();
@@ -38,9 +39,24 @@ public class JwtService {
 
     public AuthenticatedUser parse(String token) {
         Claims claims = Jwts.parser().verifyWith(key).build().parseSignedClaims(token).getPayload();
+        if (claims.getId() == null || claims.getId().isBlank()) {
+            throw new IllegalArgumentException("JWT is missing jti");
+        }
         Number department = claims.get("departmentId", Number.class);
         return new AuthenticatedUser(claims.get("uid", Number.class).longValue(), claims.getSubject(),
                 com.voydia.flowdesk.user.UserRole.valueOf(claims.get("role", String.class)),
-                department == null ? null : department.longValue());
+                department == null ? null : department.longValue(), claims.getId(),
+                claims.getExpiration().toInstant());
     }
+
+    public TokenDetails tokenDetails(String token) {
+        Claims claims = Jwts.parser().verifyWith(key).build().parseSignedClaims(token).getPayload();
+        return tokenDetails(claims);
+    }
+
+    private TokenDetails tokenDetails(Claims claims) {
+        return new TokenDetails(claims.getId(), claims.getExpiration().toInstant());
+    }
+
+    public record TokenDetails(String jti, Instant expiresAt) { }
 }

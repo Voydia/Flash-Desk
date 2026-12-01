@@ -21,5 +21,6 @@ class TicketStatusTest {
         assertFalse(TicketStatus.NEW.canTransitionTo(TicketStatus.CLOSED));
         assertFalse(TicketStatus.CANCELLED.canTransitionTo(TicketStatus.IN_PROGRESS));
         assertFalse(TicketStatus.RESOLVED.canTransitionTo(TicketStatus.ASSIGNED));
+        assertFalse(TicketStatus.CLOSED.canTransitionTo(TicketStatus.CANCELLED));
     }
 }

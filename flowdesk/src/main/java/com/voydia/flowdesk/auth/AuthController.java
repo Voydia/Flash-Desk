@@ -11,6 +11,8 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 
 @RestController
 @RequestMapping("/api/auth")
@@ -18,11 +20,23 @@ public class AuthController {
     private final UserMapper userMapper;
     private final PasswordEncoder passwordEncoder;
     private final JwtService jwtService;
+    private final TokenBlacklistService blacklist;
 
-    public AuthController(UserMapper userMapper, PasswordEncoder passwordEncoder, JwtService jwtService) {
+    public AuthController(UserMapper userMapper, PasswordEncoder passwordEncoder, JwtService jwtService,
+                          TokenBlacklistService blacklist) {
         this.userMapper = userMapper;
         this.passwordEncoder = passwordEncoder;
         this.jwtService = jwtService;
+        this.blacklist = blacklist;
+    }
+
+    @PostMapping("/logout")
+    public void logout(@AuthenticationPrincipal AuthenticatedUser user) {
+        try {
+            blacklist.revoke(user.tokenId(), user.tokenExpiresAt());
+        } catch (org.springframework.dao.DataAccessException ex) {
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "AUTHENTICATION_UNAVAILABLE", "Authentication service is temporarily unavailable");
+        }
     }
 
     @PostMapping("/login")

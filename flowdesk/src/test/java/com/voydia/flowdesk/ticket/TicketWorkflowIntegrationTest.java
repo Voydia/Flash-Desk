@@ -8,16 +8,25 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
+import org.mockito.ArgumentCaptor;
 
 import java.time.LocalDateTime;
+import java.time.Duration;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -30,6 +39,9 @@ class TicketWorkflowIntegrationTest {
     @Autowired PasswordEncoder encoder;
     @Autowired ObjectMapper objectMapper;
     @Autowired SlaService slaService;
+    @MockitoBean StringRedisTemplate redis;
+    private final Set<String> revokedKeys = ConcurrentHashMap.newKeySet();
+    private final ValueOperations<String, String> redisValues = mock(ValueOperations.class);
 
     private long deptA;
     private long deptB;
@@ -40,6 +52,12 @@ class TicketWorkflowIntegrationTest {
 
     @BeforeEach
     void setUp() {
+        revokedKeys.clear();
+        reset(redis, redisValues);
+        when(redis.hasKey(anyString())).thenAnswer(call -> revokedKeys.contains(call.getArgument(0)));
+        when(redis.opsForValue()).thenReturn(redisValues);
+        doAnswer(call -> { revokedKeys.add(call.getArgument(0)); return null; })
+                .when(redisValues).set(anyString(), eq("1"), (Duration) any());
         jdbc.update("DELETE FROM sla_events");
         jdbc.update("DELETE FROM ticket_histories");
         jdbc.update("DELETE FROM tickets");
@@ -54,6 +72,7 @@ class TicketWorkflowIntegrationTest {
         addUser("employee", "EMPLOYEE", deptA, "employee@example.test");
         addUser("other", "EMPLOYEE", deptB, "other@example.test");
         addUser("agent", "AGENT", deptA, "agent@example.test");
+        addUser("agentB", "AGENT", deptB, "agentB@example.test");
         addUser("supervisor", "SUPERVISOR", deptA, "supervisor@example.test");
         addUser("admin", "ADMIN", deptA, "admin@example.test");
         employeeId = userId("employee");
@@ -77,6 +96,76 @@ class TicketWorkflowIntegrationTest {
         long id = objectMapper.readTree(ticket).get("id").asLong();
         mvc.perform(get("/api/tickets/{id}", id).header("Authorization", bearer("other")))
                 .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("FORBIDDEN"));
+    }
+
+    @Test
+    void agentListsOnlyAssignedAndSameDepartmentUnclaimedTickets() throws Exception {
+        long ownDepartmentTicket = objectMapper.readTree(createTicket("employee")).get("id").asLong();
+        long otherDepartmentTicket = objectMapper.readTree(createTicket("other")).get("id").asLong();
+        mvc.perform(get("/api/tickets?status=NEW").header("Authorization", bearer("agent")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.records[0].id").value(ownDepartmentTicket));
+        mvc.perform(get("/api/tickets/{id}", otherDepartmentTicket).header("Authorization", bearer("agent")))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void supervisorScopeAndAdminGlobalScopeAreEnforcedForLists() throws Exception {
+        long ticketA = objectMapper.readTree(createTicket("employee")).get("id").asLong();
+        long ticketB = objectMapper.readTree(createTicket("other")).get("id").asLong();
+        mvc.perform(get("/api/tickets?status=NEW").header("Authorization", bearer("supervisor")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.records[0].id").value(ticketA));
+        mvc.perform(get("/api/tickets?priority=HIGH").header("Authorization", bearer("admin")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(2));
+        mvc.perform(get("/api/tickets/{id}/history", ticketB).header("Authorization", bearer("supervisor")))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void adminCannotUseEmployeeOrAgentOnlyActions() throws Exception {
+        long id = objectMapper.readTree(createTicket("employee")).get("id").asLong();
+        action("admin", id, "cancel", 0, Map.of()).andExpect(status().isOk());
+        long nextId = objectMapper.readTree(createTicket("employee")).get("id").asLong();
+        action("admin", nextId, "accept", 0, Map.of()).andExpect(status().isForbidden());
+        action("admin", nextId, "supplement", 0, Map.of("note", "not allowed"))
+                .andExpect(status().isForbidden());
+        action("admin", nextId, "cancel", 0, Map.of()).andExpect(status().isOk());
+        action("admin", nextId, "cancel", 1, Map.of()).andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void agentCanClaimUnassignedSameDepartmentTicketWithVersionCheck() throws Exception {
+        long id = objectMapper.readTree(createTicket("employee")).get("id").asLong();
+        action("agent", id, "accept", 0, Map.of()).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ACCEPTED"))
+                .andExpect(jsonPath("$.assigneeId").value(agentId));
+    }
+
+    @Test
+    void logoutRevokesTokenAndStoresOnlyJtiWithBoundedTtl() throws Exception {
+        String token = bearer("employee").substring("Bearer ".length());
+        var expiresAt = java.time.Instant.now().plus(Duration.ofHours(8));
+        mvc.perform(post("/api/auth/logout").header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk());
+        ArgumentCaptor<String> keyCaptor = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<Duration> ttlCaptor = ArgumentCaptor.forClass(Duration.class);
+        verify(redisValues).set(keyCaptor.capture(), eq("1"), ttlCaptor.capture());
+        assertTrue(keyCaptor.getValue().startsWith("flowdesk:auth:blacklist:"));
+        assertFalse(keyCaptor.getValue().contains(token));
+        assertTrue(ttlCaptor.getValue().compareTo(Duration.ZERO) > 0);
+        assertTrue(ttlCaptor.getValue().compareTo(Duration.ofHours(8)) <= 0);
+        mvc.perform(get("/api/tickets").header("Authorization", "Bearer " + token))
+                .andExpect(status().isUnauthorized()).andExpect(jsonPath("$.code").value("TOKEN_REVOKED"));
+    }
+
+    @Test
+    void redisFailureRejectsAuthenticatedRequest() throws Exception {
+        String token = bearer("employee");
+        when(redis.hasKey(anyString())).thenThrow(new org.springframework.data.redis.RedisSystemException("Redis unavailable", new IllegalStateException("connection refused")));
+        mvc.perform(get("/api/tickets").header("Authorization", token))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value("AUTHENTICATION_UNAVAILABLE"));
     }
 
     @Test
@@ -136,6 +225,9 @@ class TicketWorkflowIntegrationTest {
         slaService.scanOverdueTickets();
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM sla_events WHERE event_key='INITIAL_OVERDUE'", Integer.class));
         assertEquals(1, jdbc.queryForObject("SELECT sla_escalated FROM tickets WHERE ticket_no='FD-SLA-TEST'", Integer.class));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM ticket_histories WHERE action='SLA_ESCALATED'", Integer.class));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM ticket_histories WHERE action='SLA_ESCALATED' AND actor_id IS NULL", Integer.class));
+        assertEquals(1, jdbc.queryForObject("SELECT version FROM tickets WHERE ticket_no='FD-SLA-TEST'", Integer.class));
     }
 
     private org.springframework.test.web.servlet.ResultActions action(String user, long id, String action, long version, Map<String, Object> extra) throws Exception {

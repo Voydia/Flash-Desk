@@ -1,6 +1,6 @@
 # FlowDesk
 
-FlowDesk 是一个小型的企业 IT 服务台（IT service desk）单模块项目，定位为便于阅读的 Java 后端求职展示项目。它采用明确的 controller、service、mapper、entity 分层；没有使用工作流引擎、微服务，也没有使用基于 Redis 的缓存。
+FlowDesk 是一个小型的企业 IT 服务台（IT service desk）单模块项目，定位为便于阅读的 Java 后端求职展示项目。它采用明确的 controller、service、mapper、entity 分层；没有使用工作流引擎或微服务。Redis 用于 JWT 登出黑名单，不用于无依据的工单缓存。
 
 ## 技术栈与目录结构
 
@@ -11,8 +11,6 @@ FlowDesk 是一个小型的企业 IT 服务台（IT service desk）单模块项�
 - `.../ticket`：工单接口、状态规则、事务化的历史记录、定时 SLA 扫描。
 - `.../category`、`.../user`：分类与管理员工（administrator）相关接口。
 - `src/main/resources/db/migration`：带版本号的 MySQL 表结构。
-
-Redis 包含在本地基础设施栈中，但第一版实现并未使用它。无状态 JWT 认证避免了在还没有吊销/会话需求时提前引入 token 存储。
 
 ## 工单状态图
 
@@ -66,7 +64,7 @@ stateDiagram-v2
    docker compose up -d
    ```
 
-   Compose 中的 MySQL 服务会使用 `DB_PASSWORD` 创建数据库 `flowdesk` 和用户 `flowdesk`。它映射到宿主机 `localhost:3307`，避免与本机已安装且占用 `3306` 的 MySQL 冲突；容器内部仍监听 `3306`。应用从 Windows 本机启动时，启动前设置 `$env:DB_URL = 'jdbc:mysql://localhost:3307/flowdesk?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai'`。如果使用本机已安装的 MySQL，则使用它的端口（通常为 `3306`），并按需设置 `DB_URL`、`DB_USERNAME`、`DB_PASSWORD`。Redis 运行在 `localhost:6379`；当前应用行为并不依赖它。
+   Compose 中的 MySQL 服务会使用 `DB_PASSWORD` 创建数据库 `flowdesk` 和用户 `flowdesk`。它映射到宿主机 `localhost:3307`，避免与本机已安装且占用 `3306` 的 MySQL 冲突；容器内部仍监听 `3306`。应用从 Windows 本机启动时，启动前设置 `$env:DB_URL = 'jdbc:mysql://localhost:3307/flowdesk?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai'`。如果使用本机已安装的 MySQL，则使用它的端口（通常为 `3306`），并按需设置 `DB_URL`、`DB_USERNAME`、`DB_PASSWORD`。Redis 运行在 `localhost:6379`，认证需要访问其中的 JWT 黑名单。
 
 3. 在 `flowdesk/` 目录下以 `dev` profile 启动应用。例如使用 IDEA 自带的 Maven 可执行文件：
 
@@ -92,13 +90,14 @@ stateDiagram-v2
 
 ## 接口
 
-- 登录：`POST /api/auth/login`，请求体为 `{"username":"employee.demo","password":"FlowDeskDev123!"}`。
+- 登录：`POST /api/auth/login`，请求体为 `{"username":"employee.demo","password":"FlowDeskDev123!"}`。登出：已认证请求 `POST /api/auth/logout`。
 - 将返回的 token 以 `Authorization: Bearer <accessToken>` 形式携带。
+- JWT 含随机 `jti` 与过期时间。登出只将 `jti` 写入 `flowdesk:auth:blacklist:<jti>`，Redis TTL 不超过 token 剩余有效期，不存储 token 明文；已注销 token 返回统一 `401 TOKEN_REVOKED`。
 - OpenAPI UI：`http://localhost:8080/swagger-ui.html`；schema：`/v3/api-docs`。
 - 主要路由：`/api/tickets`、`/api/tickets/{id}`、`/api/tickets/{id}/history`；操作类路由包括 `/assign`、`/accept`、`/start`、`/request-information`、`/supplement`、`/resolve`、`/close`、`/reopen`、`/cancel`、`/transfer`、`/escalate`。
 - 分类路由：`GET/POST /api/categories`、`DELETE /api/categories/{id}`。用户管理：`GET/POST /api/users`。
 - 工单操作请求体需要包含当前 `version`；派单/转派还需要 `assigneeId`；备注可选。
-- 错误响应格式为 `{timestamp,status,code,message,path}`。校验失败为 `400`，未认证为 `401`，越权范围为 `403`，资源不存在为 `404`，版本过期为 `409`。
+- 错误响应格式为 `{timestamp,status,code,message,path}`。校验失败为 `400`，未认证或已注销为 `401`，越权范围为 `403`，资源不存在为 `404`，版本过期为 `409`。Redis 黑名单检查不可用时 fail-closed 拒绝认证并返回 `503 AUTHENTICATION_UNAVAILABLE`；登出写黑名单失败也返回 503，客户端应在 Redis 恢复后重试。
 
 ## 测试
 
@@ -108,13 +107,12 @@ stateDiagram-v2
 & 'E:\work\java\IntelliJ IDEA 2025.2.4\plugins\maven\lib\maven3\bin\mvn.cmd' clean test
 ```
 
-测试使用独立的 H2（MySQL 兼容模式）数据库，不需要 Docker 或外部 MySQL/Redis。覆盖的场景包括状态流转、认证与校验、员工数据范围、完整生命周期历史、历史插入失败时的事务回滚、并发乐观更新，以及重复 SLA 扫描。最后验证时间为 2026-11-29，环境为 JDK 21.0.8 与自带的 Maven 3.9.9：`mvn clean test`，9 个测试全部通过。MySQL/Flyway 启动与 Docker Compose 在当前环境中未做运行时验证。
+测试使用独立的 H2（MySQL 兼容模式）数据库，并以 Redis mock 验证黑名单逻辑，不需要 Docker 或外部 MySQL/Redis。覆盖角色数据范围、认证与校验、登出与 Redis 故障、完整生命周期历史、历史插入失败时的事务回滚、并发乐观更新，以及 SLA 重复扫描幂等。请以本次交付验证结果为准；MySQL/Flyway 启动与 Docker Compose 未由测试覆盖。
 
 ## 设计边界
 
 - SLA 目标只是按优先级设定的简单耗时阈值；没有建模工作日历与节假日。
 - 默认每分钟执行一次进程内定时扫描。对于这个单实例的第一版已足够；不包含持久化的分布式调度器。
 - SLA 升级会把优先级改为 `CRITICAL` 并写入一条 `INITIAL_OVERDUE` 事件。未实现邮件/聊天通知与可配置的升级策略。
-- JWT 是无状态的，8 小时后过期。过滤器在已认证请求中会读取用户记录，因此被禁用的用户和角色/部门变更能够生效；未实现 token 吊销/登出。
-- Redis 已为本地探索预留，但目前未使用。
+- JWT 默认 8 小时过期。过滤器读取当前用户记录，因此禁用用户以及角色/部门变更能够生效；登出通过 Redis `jti` 黑名单立即吊销 token。Redis 不可用时采用 fail-closed（拒绝认证并返回 503），因此 Redis 故障期间已认证 API 不可用。
 - 用户管理只支持创建与列表查询。编辑/删除用户、部门管理接口、附件以及前端不在本版本范围内。
